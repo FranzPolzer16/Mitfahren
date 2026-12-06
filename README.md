@@ -15,7 +15,9 @@ Eine vollständige Multi-Plattform-Anwendung mit **Flutter** (Android, iOS, Wind
 ## 🚀 Aktuelles Release & Direkt-Downloads
 
 <!-- LATEST_RELEASE_START -->
-Sobald der erste Release-Build abgeschlossen ist, stehen hier die automatisch generierten Release-Informationen sowie alle fertigen Pakete bereit.
+**Version `v1.0.0` (Build `+1` – Stand: 06.12.2026)**
+
+Mit der Version 1.0.0 startet „Mitfahren“ als plattformübergreifende Lösung für die Organisation von Fahrgemeinschaften und die automatisierte monatliche Kostenabrechnung. Die App bietet eine sichere Benutzerverwaltung, detaillierte Kfz-Datenpflege und eine intelligente Abrechnungslogik auf Basis von Google Sheets.
 <!-- LATEST_RELEASE_END -->
 
 | Plattform | Direkt-Download (aktuellstes Release) | Hinweis |
