@@ -135,22 +135,22 @@ jobs:
             label: Android APK
             os: ubuntu-latest
             artifact_name: Mitfahren-android.apk
-          - platform: ios
-            label: iOS IPA (Unsigned)
-            os: macos-latest
-            artifact_name: Mitfahren-ios.ipa
+         # - platform: ios
+          #  label: iOS IPA (Unsigned)
+         #   os: macos-latest
+        #    artifact_name: Mitfahren-ios.ipa
           - platform: windows
             label: Windows x64
             os: windows-latest
             artifact_name: Mitfahren-windows.zip
-          - platform: macos
-            label: macOS Universal
-            os: macos-latest
-            artifact_name: Mitfahren-macos.zip
-          - platform: linux
-            label: Linux x64
-            os: ubuntu-latest
-            artifact_name: Mitfahren-linux.tar.gz
+        #  - platform: macos
+        #    label: macOS Universal
+       #     os: macos-latest
+       #     artifact_name: Mitfahren-macos.zip
+      #    - platform: linux
+       #     label: Linux x64
+       #     os: ubuntu-latest
+      #      artifact_name: Mitfahren-linux.tar.gz
           - platform: web
             label: Web Bundle
             os: ubuntu-latest
