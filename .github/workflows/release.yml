@@ -1,0 +1,384 @@
+name: Multi-Platform Build & Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      use_ai:
+        description: 'Release-Texte automatisch mit Gemini KI generieren?'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ============================================================================
+  # 1. VERSION PRÜFEN, TESTS AUSFÜHREN & KI-RELEASE-NOTES VORBEREITEN
+  # ============================================================================
+  prepare:
+    name: 🔍 Analyse, Tests & Version
+    runs-on: ubuntu-latest
+    if: "!contains(github.event.head_commit.message, '[skip ci]') || github.event_name == 'workflow_dispatch'"
+    outputs:
+      full_version: ${{ steps.version.outputs.full_version }}
+      semver: ${{ steps.version.outputs.semver }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      tag: ${{ steps.version.outputs.tag }}
+      release_mode: ${{ steps.version.outputs.release_mode }}
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🏷 Version aus pubspec.yaml lesen & Release-Modus bestimmen
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p metadata
+
+          RAW_VERSION=$(grep -E '^version:[[:space:]]*' pubspec.yaml | head -n 1 | sed -E 's/^version:[[:space:]]*//; s/[[:space:]#].*$//; s/["'\'']//g')
+          if [[ -z "$RAW_VERSION" ]]; then
+            echo "::error::Konnte 'version:' in pubspec.yaml nicht finden!"
+            exit 1
+          fi
+
+          if [[ "$RAW_VERSION" == *"+"* ]]; then
+            SEMVER="${RAW_VERSION%%+*}"
+            BUILD_NUMBER="${RAW_VERSION#*+}"
+          else
+            SEMVER="$RAW_VERSION"
+            BUILD_NUMBER="1"
+          fi
+
+          TAG="v${SEMVER}"
+
+          echo "Gefundene Version: ${RAW_VERSION} -> Version=${SEMVER}, Build=${BUILD_NUMBER}, Tag=${TAG}"
+
+          # Prüfen, ob für diese Hauptversion (vX.Y.Z) bereits ein Release existiert:
+          # - Existiert es bereits (z. B. +1 -> +2 hochgezählt): Dateien & Notizen im aktuellen Release updaten
+          # - Existiert es noch nicht (z. B. 1.0.0 -> 1.0.1 oder allererstes Release): Neues Release anlegen
+          if gh release view "$TAG" --json body --jq '.body' > metadata/existing_release_body.md 2>/dev/null; then
+            RELEASE_MODE="update_release"
+            PREV_TAG="$TAG"
+            echo "🔄 Release ${TAG} existiert bereits -> Modus: update_release (Assets & Build-Info aktualisieren)"
+          else
+            rm -f metadata/existing_release_body.md
+            RELEASE_MODE="new_release"
+            PREV_TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty' 2>/dev/null || true)
+            echo "🚀 Release ${TAG} existiert noch nicht -> Modus: new_release (Vorheriges Release: ${PREV_TAG:-keines})"
+          fi
+
+          {
+            echo "full_version=${RAW_VERSION}"
+            echo "semver=${SEMVER}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "tag=${TAG}"
+            echo "release_mode=${RELEASE_MODE}"
+            echo "prev_tag=${PREV_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 💙 Flutter einrichten
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: 🧪 Abhängigkeiten prüfen, Code-Analyse & Unit-Tests
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+
+      - name: 🧠 Release-Notes generieren (Gemini KI mit Fallback)
+        env:
+          SEMVER: ${{ steps.version.outputs.semver }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          FULL_VERSION: ${{ steps.version.outputs.full_version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_MODE: ${{ steps.version.outputs.release_mode }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          USE_AI: ${{ github.event_name != 'workflow_dispatch' || inputs.use_ai }}
+        run: dart run .github/scripts/generate_release_notes.dart
+
+      - name: 📤 Release-Metadaten speichern
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: metadata/
+          if-no-files-found: error
+
+  # ============================================================================
+  # 2. ALLE FLUTTER-PLATTFORMEN PARALLEL BAUEN (OHNE SHOREBIRD)
+  # ============================================================================
+  build:
+    name: 🏗 Build (${{ matrix.label }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            label: Android APK
+            os: ubuntu-latest
+            artifact_name: Mitfahren-android.apk
+          - platform: ios
+            label: iOS IPA (Unsigned)
+            os: macos-latest
+            artifact_name: Mitfahren-ios.ipa
+          - platform: windows
+            label: Windows x64
+            os: windows-latest
+            artifact_name: Mitfahren-windows.zip
+          - platform: macos
+            label: macOS Universal
+            os: macos-latest
+            artifact_name: Mitfahren-macos.zip
+          - platform: linux
+            label: Linux x64
+            os: ubuntu-latest
+            artifact_name: Mitfahren-linux.tar.gz
+          - platform: web
+            label: Web Bundle
+            os: ubuntu-latest
+            artifact_name: Mitfahren-web.zip
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: ☕ Java 17 für Android einrichten
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: 🐧 Linux-Systemabhängigkeiten installieren
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - name: 💙 Flutter einrichten
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: 📦 Flutter Pakete laden
+        run: flutter pub get
+
+      - name: 🚀 Plattform bauen & Release-Archiv schnüren
+        shell: bash
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          case "$PLATFORM" in
+            android)
+              flutter build apk --release --build-name="$SEMVER" --build-number="$BUILD_NUMBER"
+              if [[ -f build/app/outputs/flutter-apk/app-release.apk ]]; then
+                cp build/app/outputs/flutter-apk/app-release.apk dist/Mitfahren-android.apk
+              else
+                cp build/app/outputs/apk/release/app-release.apk dist/Mitfahren-android.apk
+              fi
+              ;;
+
+            ios)
+              flutter build ios --release --no-codesign --build-name="$SEMVER" --build-number="$BUILD_NUMBER"
+              rm -rf Payload
+              mkdir -p Payload
+              cp -R build/ios/iphoneos/Runner.app Payload/Runner.app
+              ditto -c -k --sequesterRsrc --keepParent Payload dist/Mitfahren-ios.ipa
+              ;;
+
+            windows)
+              flutter build windows --release --build-name="$SEMVER" --build-number="$BUILD_NUMBER"
+              powershell.exe -NoProfile -Command "Compress-Archive -Path 'build/windows/x64/runner/Release/*' -DestinationPath 'dist/Mitfahren-windows.zip' -Force"
+              ;;
+
+            macos)
+              flutter build macos --release --build-name="$SEMVER" --build-number="$BUILD_NUMBER"
+              APP_BUNDLE=$(ls -d build/macos/Build/Products/Release/*.app | head -n 1)
+              ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" dist/Mitfahren-macos.zip
+              ;;
+
+            linux)
+              flutter build linux --release --build-name="$SEMVER" --build-number="$BUILD_NUMBER"
+              tar -czf dist/Mitfahren-linux.tar.gz -C build/linux/x64/release/bundle .
+              ;;
+
+            web)
+              flutter build web --release --build-name="$SEMVER" --build-number="$BUILD_NUMBER"
+              (cd build/web && zip -qr "$GITHUB_WORKSPACE/dist/Mitfahren-web.zip" .)
+              ;;
+          esac
+
+          ls -lh dist/
+
+      - name: 📤 Gebautes Paket hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.platform }}
+          path: dist/${{ matrix.artifact_name }}
+          if-no-files-found: error
+
+  # ============================================================================
+  # 3. GITHUB RELEASE ANLEGEN ODER BESTEHENDES RELEASE AKTUALISIEREN
+  # ============================================================================
+  publish:
+    name: 🚀 Release veröffentlichen / aktualisieren
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 📥 Release-Metadaten laden
+        uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: metadata
+
+      - name: 📥 Alle gebauten Plattform-Pakete zusammenführen
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: release_assets
+          merge-multiple: true
+
+      - name: 🔐 version.json & SHA256-Prüfsummen erzeugen
+        env:
+          FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat <<EOF > release_assets/version.json
+          {
+            "app": "Mitfahren",
+            "version": "${FULL_VERSION}",
+            "semver": "${SEMVER}",
+            "buildNumber": ${BUILD_NUMBER},
+            "tag": "${TAG}",
+            "commit": "${GITHUB_SHA}",
+            "publishedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          }
+          EOF
+
+          (
+            cd release_assets
+            sha256sum Mitfahren-* version.json > SHA256SUMS.txt
+          )
+          ls -lh release_assets/
+
+      - name: 📦 GitHub Release erstellen oder Dateien aktualisieren
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_MODE: ${{ needs.prepare.outputs.release_mode }}
+        run: |
+          set -euo pipefail
+          TITLE="Mitfahren v${SEMVER} (Build ${BUILD_NUMBER})"
+
+          if [[ "$RELEASE_MODE" == "new_release" ]]; then
+            echo "🚀 Erstelle neues GitHub Release ${TAG}: ${TITLE}"
+            gh release create "$TAG" release_assets/* \
+              --title "$TITLE" \
+              --notes-file metadata/release_body.md \
+              --target "${GITHUB_SHA}" \
+              --latest
+          else
+            echo "🔄 Aktualisiere bestehendes GitHub Release ${TAG} auf Build +${BUILD_NUMBER}"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -fa "$TAG" -m "$TITLE" "${GITHUB_SHA}"
+            git push origin "refs/tags/${TAG}" --force
+
+            gh release upload "$TAG" release_assets/* --clobber
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes-file metadata/release_body.md
+          fi
+
+      - name: 📝 CHANGELOG.md & README.md bei neuer Hauptversion aktualisieren
+        if: needs.prepare.outputs.release_mode == 'new_release'
+        continue-on-error: true
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout "${{ github.ref_name }}"
+          git pull --rebase origin "${{ github.ref_name }}"
+
+          # 1. CHANGELOG.md erweitern
+          if [[ -s metadata/changelog_entry.md ]]; then
+            if [[ -f CHANGELOG.md ]]; then
+              # Vorhandenen Header beibehalten oder neuen Eintrag oben einfügen
+              if head -n 1 CHANGELOG.md | grep -q "^# "; then
+                {
+                  head -n 2 CHANGELOG.md
+                  echo ""
+                  cat metadata/changelog_entry.md
+                  tail -n +3 CHANGELOG.md
+                } > CHANGELOG.tmp && mv CHANGELOG.tmp CHANGELOG.md
+              else
+                cat metadata/changelog_entry.md CHANGELOG.md > CHANGELOG.tmp && mv CHANGELOG.tmp CHANGELOG.md
+              fi
+            else
+              {
+                echo "# Changelog"
+                echo ""
+                cat metadata/changelog_entry.md
+              } > CHANGELOG.md
+            fi
+          fi
+
+          # 2. README.md zwischen <!-- LATEST_RELEASE_START --> und <!-- LATEST_RELEASE_END --> aktualisieren
+          if [[ -s metadata/readme_summary.md && -f README.md ]] && grep -q "<!-- LATEST_RELEASE_START -->" README.md; then
+            node -e '
+              const fs = require("fs");
+              const readme = fs.readFileSync("README.md", "utf8");
+              const summary = fs.readFileSync("metadata/readme_summary.md", "utf8").trim();
+              const start = "<!-- LATEST_RELEASE_START -->";
+              const end = "<!-- LATEST_RELEASE_END -->";
+              const regex = new RegExp(`${start}[\\s\\S]*?${end}`);
+              const updated = readme.replace(regex, `${start}\n${summary}\n${end}`);
+              fs.writeFileSync("README.md", updated, "utf8");
+            '
+          fi
+
+          if [[ -n $(git status --porcelain CHANGELOG.md README.md) ]]; then
+            git add CHANGELOG.md README.md
+            git commit -m "docs: Update CHANGELOG & README for v${SEMVER} [skip ci]"
+            git push origin "${{ github.ref_name }}"
+          else
+            echo "Keine Dokumentationsänderungen erforderlich."
+          fi
