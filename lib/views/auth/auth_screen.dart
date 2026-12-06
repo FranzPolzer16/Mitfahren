@@ -132,7 +132,7 @@ class _AuthScreenState extends State<AuthScreen>
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  'Willkommen12',
+                  'Willkommen',
                   textAlign: TextAlign.center,
                   style: theme.textTheme.headlineSmall?.copyWith(
                     fontWeight: FontWeight.bold,
