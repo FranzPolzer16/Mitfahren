@@ -112,27 +112,74 @@ class ApiService {
     ),
   ];
 
+  /// Sendet eine POST-Anfrage und folgt dabei 301/302/303-Weiterleitungen per GET
+  /// (sowie 307/308 per POST). Auf Android/iOS/Desktop folgt dart:io bei HTTP POST
+  /// standardmäßig keinen 302-Redirects – Google Apps Script liefert das JSON-Ergebnis
+  /// von doPost(e) jedoch immer hinter einem 302-Redirect (script.googleusercontent.com) aus.
+  Future<http.Response> _postWithRedirects(
+    Uri uri,
+    Map<String, dynamic> payload, {
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    final encodedBody = jsonEncode(payload);
+    const postHeaders = <String, String>{
+      'Content-Type': 'text/plain;charset=utf-8',
+      'Accept': 'application/json',
+    };
+
+    Uri currentUri = uri;
+    http.Response response = await http
+        .post(currentUri, headers: postHeaders, body: encodedBody)
+        .timeout(timeout);
+
+    int redirectCount = 0;
+    while ((response.statusCode == 301 ||
+            response.statusCode == 302 ||
+            response.statusCode == 303 ||
+            response.statusCode == 307 ||
+            response.statusCode == 308) &&
+        redirectCount < 5) {
+      final location = response.headers['location'];
+      if (location == null || location.isEmpty) {
+        break;
+      }
+      currentUri = currentUri.resolve(location);
+      if (response.statusCode == 307 || response.statusCode == 308) {
+        response = await http
+            .post(currentUri, headers: postHeaders, body: encodedBody)
+            .timeout(timeout);
+      } else {
+        response = await http
+            .get(currentUri, headers: const {'Accept': 'application/json'})
+            .timeout(timeout);
+      }
+      redirectCount++;
+    }
+
+    return response;
+  }
+
   /// Testet die Verbindung zu einer Google Apps Script URL
   Future<bool> testConnection(String url) async {
     try {
       final cleanUrl = url.trim();
       final uri = Uri.parse(cleanUrl).replace(queryParameters: {'action': 'ping'});
       final response = await http.get(uri).timeout(const Duration(seconds: 10));
-      if (response.statusCode >= 200 && response.statusCode < 400) {
-        final data = jsonDecode(response.body);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        final data = jsonDecode(utf8.decode(response.bodyBytes));
         return data['success'] == true;
       }
       return false;
     } catch (_) {
-      // Alternativ per POST testen
+      // Alternativ per POST (inkl. Redirect-Auflösung) testen
       try {
-        final response = await http.post(
+        final response = await _postWithRedirects(
           Uri.parse(url.trim()),
-          headers: {'Content-Type': 'text/plain;charset=utf-8'},
-          body: jsonEncode({'action': 'ping'}),
-        ).timeout(const Duration(seconds: 10));
-        if (response.statusCode >= 200 && response.statusCode < 400) {
-          final data = jsonDecode(response.body);
+          {'action': 'ping'},
+          timeout: const Duration(seconds: 10),
+        );
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          final data = jsonDecode(utf8.decode(response.bodyBytes));
           return data['success'] == true;
         }
       } catch (_) {}
@@ -147,18 +194,19 @@ class ApiService {
       throw Exception('Keine Google Apps Script URL hinterlegt. Bitte in den Einstellungen konfigurieren.');
     }
 
+    String responseText = '';
     try {
-      // text/plain verhindert Preflight-CORS-Blockaden in Flutter Web bei Google Apps Script
-      final response = await http.post(
-        Uri.parse(url),
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: jsonEncode(payload),
-      ).timeout(const Duration(seconds: 25));
+      // text/plain verhindert Preflight-CORS-Blockaden in Flutter Web bei Google Apps Script;
+      // _postWithRedirects löst den 302-Redirect von Google Apps Script auf Android/iOS/Desktop auf.
+      final response = await _postWithRedirects(
+        Uri.parse(url.trim()),
+        payload,
+      );
 
-      if (response.statusCode >= 200 && response.statusCode < 400) {
-        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      responseText = utf8.decode(response.bodyBytes);
+
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        final decoded = jsonDecode(responseText) as Map<String, dynamic>;
         if (decoded['success'] != true) {
           throw Exception(decoded['error'] ?? 'Unbekannter Serverfehler.');
         }
@@ -168,7 +216,15 @@ class ApiService {
       }
     } catch (e) {
       if (e is FormatException) {
-        throw Exception('Antwort vom Server konnte nicht als JSON verarbeitet werden. Bitte prüfen Sie die Web-App-Berechtigungen (Zugriff: "Jeder").');
+        if (responseText.contains('accounts.google.com') ||
+            responseText.contains('ServiceLogin')) {
+          throw Exception(
+            'Google verlangt eine Google-Anmeldung. Bitte stellen Sie die Web-App in Google Apps Script auf Zugriff: "Jeder" (nicht "Jeder mit einem Google-Konto") und verwenden Sie die /exec-URL.',
+          );
+        }
+        throw Exception(
+          'Antwort vom Server konnte nicht als JSON verarbeitet werden. Bitte prüfen Sie die /exec-URL und Berechtigung (Zugriff: "Jeder").',
+        );
       }
       rethrow;
     }
