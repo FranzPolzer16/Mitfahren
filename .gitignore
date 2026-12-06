@@ -49,6 +49,11 @@ app.*.map.json
 *.env
 *.env.*
 
+# Local CI/release script output
+/dist/
+/metadata/
+/release_assets/
+
 # Release packaging temp directories
 /dist/
 /metadata/
