@@ -49,3 +49,9 @@ app.*.map.json
 *.env
 *.env.*
 
+# Release packaging temp directories
+/dist/
+/metadata/
+/release_assets/
+/Payload/
+
